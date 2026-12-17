@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Companion
 // @namespace    https://github.com/nonlog/my_scripts
-// @version      2.2.18
+// @version      2.2.19
 // @description  Gemini Web companion: native Google Gemini M3 design language, 5h/weekly usage quotas, compact top sidebar nav with Connectors shortcut & folded More menu, sidebar Projects (63 deduplicated Google Lumi monochrome SVG icons, sidenav-island-host support, new-chat-in-project, active project pill, Replace Notebooks & WebDAV sync), quick @ connector preset button (Executor / Gemini Dev / Dual), full-history Markdown export, Auto Medium/High thinking level, Chinese/English UI, and right-side turn timeline.
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 108 108'%3E%3Crect width='108' height='108' rx='26' fill='%231A73E8'/%3E%3Cpath d='M54 24C57 41 67 51 84 54C67 57 57 67 54 84C51 67 41 57 24 54C41 51 51 41 54 24Z' fill='%23FFFFFF'/%3E%3C/svg%3E
 // @homepage     https://github.com/nonlog/my_scripts
@@ -9,8 +9,10 @@
 // @updateURL    https://raw.githubusercontent.com/nonlog/my_scripts/master/gemini-companion.meta.js
 // @downloadURL  https://raw.githubusercontent.com/nonlog/my_scripts/master/gemini-companion.user.js
 // @match        https://gemini.google.com/*
+// @noframes
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @connect      *
 // ==/UserScript==
 
@@ -19,6 +21,7 @@
 
   if (window.top !== window.self) return;
 
+  const pageWin = typeof unsafeWindow !== 'undefined' && unsafeWindow ? unsafeWindow : window;
   const INSTANCE_ID = 'gxu_' + Math.random().toString(36).slice(2) + '_' + Date.now();
 
   // Clean up any older instance + DOM nodes if hot-reloaded or duplicated across script managers/sandboxes
@@ -264,8 +267,6 @@
     syncLanguageButton();
     queueNativeTranslation(document.body);
     flushNativeTranslations();
-    if (uiRefs.autoHighBtn) uiRefs.autoHighBtn.textContent = isAutoHighEnabled()
-      ? uiText('Auto High: ON', '自动高思考：开') : uiText('Auto High: OFF', '自动高思考：关');
     renderQuotaUI();
     syncWorkspaceModeUI();
     syncTimeline();
@@ -537,6 +538,7 @@
     const preference = getLanguagePreference();
     button.textContent = { zh: '中文', en: 'English', auto: uiText('Auto', '自动') }[preference];
     button.setAttribute('aria-label', uiText('Language', '语言') + ' · ' + button.textContent);
+    uiRefs.languageMenu?.setAttribute('aria-label', uiText('Language', '语言'));
     for (const option of uiRefs.languageMenu?.querySelectorAll('[data-language]') || []) {
       option.setAttribute('aria-selected', String(option.getAttribute('data-language') === preference));
     }
@@ -1636,6 +1638,12 @@
 
       .gxu-mode-pill[data-mode="task"] {
         color: var(--gxu-accent-warn);
+      }
+
+      #gxu-workspace-mode[data-wire-warn="true"] {
+        color: var(--gxu-text);
+        border-color: var(--gxu-accent-warn);
+        background: color-mix(in srgb, var(--gxu-accent-warn) 24%, var(--gxu-surface-hover));
       }
 
       .gxu-mode-pill[data-hidden="true"] {
@@ -3111,7 +3119,7 @@
       'aria-label': uiText('Language', '语言'), hidden: '',
     }, ['zh', 'en', 'auto'].map(language => h('button', {
       type: 'button', className: 'gxu-language-option', role: 'option',
-      'data-language': language, 'aria-selected': String(language === getLanguagePreference()),
+      'data-language': language, tabindex: '-1', 'aria-selected': String(language === getLanguagePreference()),
       textContent: { zh: '中文', en: 'English', auto: uiText('Auto', '自动') }[language],
     })));
     const closeLanguageMenu = (restoreFocus = false) => {
@@ -3144,7 +3152,10 @@
         event.preventDefault();
         options[(current + offset + options.length) % options.length].focus();
       }
-      if (event.key === 'Tab') closeLanguageMenu();
+      if (event.key === 'Tab') {
+        // Move focus to the trigger before the browser handles Tab / Shift+Tab.
+        closeLanguageMenu(true);
+      }
     });
     // Abort removes document listeners on cleanup or a quota-widget remount.
     languageMenuController?.abort();
@@ -3164,6 +3175,7 @@
     const workspaceModePill = h('span', {
       className: 'gxu-mode-pill',
       id: 'gxu-workspace-mode',
+      'data-wire-warn': 'false',
       'data-mode': 'chat',
       'data-hidden': 'true',
       textContent: uiText('Chat', '对话'),
@@ -3290,7 +3302,9 @@
       autoHighBtn.setAttribute('data-enabled', next !== 'off' ? 'true' : 'false');
       autoHighBtn.setAttribute('data-level', next);
       autoHighBtn.textContent = formatAutoThinkingLabel(next);
+      syncWorkspaceModeUI();
       if (next !== 'off') {
+        taskPrewarmScope = '';
         autoHighDoneScopes.clear();
         autoHighUserOverrides.clear();
         autoHighAttempts.clear();
@@ -4595,7 +4609,7 @@
     for (const menu of menus) {
       const container = menu.querySelector?.('.mat-mdc-menu-content, .mat-menu-content') || menu;
       if (container.querySelector?.('#gxu-menu-export-md')) continue;
-      if (!isTopRightConversationMenu(menu)) continue;
+      if (isOwnNode(menu) || !isTopRightConversationMenu(menu)) continue;
 
       const existingItems = Array.from(container.children || []);
       const downloadPdfItem = existingItems.find((el) => MENU_PDF_RE.test(menuItemLabel(el)));
@@ -4733,6 +4747,201 @@
   let autoHighRetryTimer = null;
   let lastObservedConvKey = '';
   let lastObservedWorkspaceMode = 'chat';
+  let taskPrewarmScope = '';
+  let taskPrewarmInFlight = false;
+  let taskPrewarmGuard = null;
+  let taskPrewarmLastAttemptAt = 0;
+  let taskPrewarmRetryTimer = null;
+  let taskPrewarmResult = null;
+  let workspaceEpoch = 0;
+  let workspacePath = location.pathname;
+  let workspaceTornDown = false;
+  let wireContext = null;
+  let wireExpiryTimer = null;
+  const WIRE_TTL_MS = 120000;
+  const WIRE_MODES = { 3: 'Neon', 7: 'Hydrogen', 8: 'Carbon', 4: 'Auto' };
+  const WIRE_LEVELS = { 1: 'Low', 2: 'High', 3: 'DeepThink', 4: 'Medium' };
+  const DRAFT_APP_PATH_RE = /^\/(?:u\/\d+\/)?app\/?$/;
+  const DRAFT_MODE_SELECTORS = {
+    chat: 'button[jslog^="370079;"], [data-value="0"] button, button[data-value="0"], [role="tab"][data-value="0"]',
+    task: 'button[jslog^="370080;"], [data-value="40"] button, button[data-value="40"], [role="tab"][data-value="40"]',
+  };
+  const SEND_PROMPT_SELECTOR = 'button.send-button:not(.stop), button[data-test-id="send-button"], button[aria-label="Send"], button[aria-label="Send message"], button[aria-label="发送"]';
+
+  // Read only the requested protobuf paths; skip unrelated wire fields without copying.
+  function readWireField(bytes, path, leafType) {
+    if (!bytes) return null;
+    let pos = 0;
+    function varint() {
+      let value = 0;
+      for (let i = 0; i < 10 && pos < bytes.length; i++) {
+        const b = bytes[pos++];
+        value += (b & 127) * 2 ** (7 * i);
+        if (!(b & 128)) {
+          if (i === 9 && b > 1) break;
+          return value;
+        }
+      }
+      throw new Error('Invalid protobuf varint');
+    }
+    while (pos < bytes.length) {
+      const tag = varint();
+      if (!Number.isSafeInteger(tag) || tag < 8 || tag > 0xffffffff) throw new Error('Invalid protobuf tag');
+      const type = tag % 8;
+      const wanted = Math.floor(tag / 8) === path[0];
+      if (type === 0) {
+        const value = varint();
+        if (wanted && path.length === 1 && leafType === 0) {
+          return Number.isSafeInteger(value) ? value : null;
+        }
+      } else if (type === 2) {
+        const size = varint();
+        if (!Number.isSafeInteger(size) || size > bytes.length - pos) throw new Error('Invalid protobuf length');
+        if (wanted) {
+          const slice = bytes.subarray(pos, pos + size);
+          if (path.length === 1 && leafType === 2) return slice;
+          if (path.length > 1) {
+            const value = readWireField(slice, path.slice(1), leafType);
+            if (value !== null) return value;
+          }
+        }
+        pos += size;
+      } else if (type === 1 || type === 5) {
+        pos += type === 1 ? 8 : 4;
+        if (pos > bytes.length) throw new Error('Truncated protobuf field');
+      } else {
+        throw new Error('Unsupported protobuf wire type');
+      }
+    }
+    return null;
+  }
+
+  function decodeProcessSession(body, url) {
+    const params = typeof body === 'string' ? new URLSearchParams(body) : body;
+    const encoded = params?.get?.('req0___data__');
+    if ((params?.get?.('ofs') ?? url.searchParams.get('ofs')) !== '0' || typeof encoded !== 'string' || !encoded || encoded.length > 8_000_000) return null;
+    const binary = pageWin.atob(encoded.replace(/-/g, '+').replace(/_/g, '/'));
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    const model = readWireField(bytes, [1, 1, 2], 2);
+    return {
+      modelId: model?.length ? new TextDecoder().decode(model) : null,
+      field80: readWireField(bytes, [1, 8, 5, 1, 80], 0),
+      field81: readWireField(bytes, [1, 8, 5, 1, 81], 0),
+    };
+  }
+
+  function clearWorkspaceWire() {
+    clearTimeout(wireExpiryTimer);
+    wireExpiryTimer = null;
+    if (wireContext && pageWin.__GXU_LAST_WIRE__ === wireContext.reading) delete pageWin.__GXU_LAST_WIRE__;
+    wireContext = null;
+  }
+
+  function recordWorkspaceWire(source, fields) {
+    if (!fields || (fields.field80 === null && fields.field81 === null)) return;
+    const ts = Date.now();
+    const pathname = location.pathname;
+    const mode = getWorkspaceMode();
+    const model = findModePickerButton();
+    const modelBase = model ? extractModeButtonMeta(model).modelBase : '';
+    if (source === 'batchexecute:aPya6c' && wireContext?.pathname === pathname && wireContext.modelBase === modelBase &&
+        wireContext.reading.workspaceMode === mode && wireContext.reading.source === 'processSession' && ts - wireContext.reading.ts < 1500) return;
+    const { modelId, field80, field81 } = fields;
+    const reading = { ts, source, modelId, field80, field81, modeName: WIRE_MODES[field80] || null,
+      thinkingName: WIRE_LEVELS[field81] || null, workspaceMode: mode };
+    pageWin.__GXU_LAST_WIRE__ = reading;
+    wireContext = { pathname, modelBase, reading };
+    clearTimeout(wireExpiryTimer);
+    wireExpiryTimer = setTimeout(() => {
+      clearWorkspaceWire();
+      syncWorkspaceModeUI();
+    }, WIRE_TTL_MS);
+    syncWorkspaceModeUI();
+  }
+
+  function installWorkspaceWireTap() {
+    const proto = pageWin.XMLHttpRequest?.prototype;
+    if (!proto || proto.send?.__gxuWireTap) return () => {};
+    const { open, send, setRequestHeader } = proto;
+    if ([open, send, setRequestHeader].some((method) => typeof method !== 'function')) return () => {};
+    const requests = new WeakMap();
+    let active = true;
+    const tappedOpen = function (...args) {
+      const result = open.apply(this, args);
+      if (!active) return result;
+      requests.delete(this);
+      try {
+        if (String(args[0]).toUpperCase() !== 'POST') return result;
+        const url = new URL(args[1], location.href);
+        if (url.hostname === 'geminiweb-pa.clients6.google.com' && url.pathname === '/v1/processSession') {
+          requests.set(this, { url, source: 'processSession' });
+        } else if (url.origin === location.origin && url.pathname.endsWith('/batchexecute') && url.searchParams.get('rpcids')?.split(',').includes('aPya6c')) {
+          requests.set(this, { url, source: 'batchexecute:aPya6c' });
+        }
+      } catch { /* Telemetry must not affect the request. */ }
+      return result;
+    };
+    const tappedHeader = function (...args) {
+      const result = setRequestHeader.apply(this, args);
+      const request = active && requests.get(this);
+      if (request?.source === 'batchexecute:aPya6c' && typeof args[0] === 'string' && args[0].toLowerCase() === 'x-goog-ext-525001261-jspb') {
+        request.header = args[1];
+      }
+      return result;
+    };
+    const tappedSend = function (...args) {
+      const request = active && requests.get(this);
+      const result = send.apply(this, args);
+      if (!request) return result;
+      try {
+        if (request.source === 'processSession') {
+          recordWorkspaceWire(request.source, decodeProcessSession(args[0], request.url));
+        } else if (typeof request.header === 'string') {
+          const arr = JSON.parse(request.header);
+          if (Array.isArray(arr)) {
+            recordWorkspaceWire(request.source, { modelId: null,
+              field80: Number.isSafeInteger(arr[14]) ? arr[14] : null,
+              field81: Number.isSafeInteger(arr[15]) ? arr[15] : null });
+          }
+        }
+      } catch { /* Missing or malformed telemetry is harmless. */ }
+      return result;
+    };
+    tappedSend.__gxuWireTap = true;
+    const methods = { open: tappedOpen, send: tappedSend, setRequestHeader: tappedHeader };
+    const originals = { open, send, setRequestHeader };
+    const cleanup = () => {
+      active = false;
+      for (const [key, wrapper] of Object.entries(methods)) {
+        try {
+          if (proto[key] === wrapper) proto[key] = originals[key];
+        } catch { /* A locked wrapper remains inert. */ }
+      }
+    };
+    try {
+      Object.assign(proto, methods);
+    } catch {
+      cleanup();
+    }
+    return cleanup;
+  }
+
+  function noteWorkspacePathChange() {
+    const nextPath = location.pathname;
+    if (nextPath === workspacePath) return;
+    if (wireContext?.pathname === workspacePath && DRAFT_APP_PATH_RE.test(workspacePath) &&
+        /^app:[A-Za-z0-9_-]+$/.test(extractConversationKey(nextPath)) &&
+        workspacePath.match(/^\/u\/\d+/)?.[0] === nextPath.match(/^\/u\/\d+/)?.[0] && Date.now() - wireContext.reading.ts < 10000) {
+      wireContext.pathname = nextPath;
+      if (wireContext.reading.workspaceMode === 'task') detectedTaskConvs.add(extractConversationKey(nextPath));
+    } else if (wireContext?.pathname !== nextPath) {
+      clearWorkspaceWire();
+    }
+    workspacePath = nextPath;
+    workspaceEpoch++;
+    taskPrewarmScope = '';
+    taskPrewarmResult = null;
+  }
 
   function normalizeAutoThinkingLevel(raw) {
     const val = String(raw ?? '').trim().toLowerCase();
@@ -4889,20 +5098,34 @@
   }
 
   function syncWorkspaceModeUI() {
+    if (workspaceTornDown) return;
     const convKey = extractConversationKey();
     const mode = getWorkspaceMode();
     if (convKey) {
       lastObservedConvKey = convKey;
       lastObservedWorkspaceMode = mode;
     }
-    if (uiRefs.workspaceModePill) {
-      if (!convKey) {
-        setAttrIfChanged(uiRefs.workspaceModePill, 'data-hidden', 'true');
-      } else {
-        setAttrIfChanged(uiRefs.workspaceModePill, 'data-hidden', 'false');
-        setAttrIfChanged(uiRefs.workspaceModePill, 'data-mode', mode);
-        uiRefs.workspaceModePill.textContent = mode === 'task' ? uiText('Task', '任务') : uiText('Chat', '对话');
-      }
+    const pill = uiRefs.workspaceModePill;
+    if (pill) {
+      const task = mode === 'task';
+      const picker = task && findModePickerButton();
+      const scope = picker ? getCurrentAutoHighScope(picker, mode) : null;
+      const modelMatches = !scope || !wireContext?.modelBase || wireContext.modelBase === scope.meta.modelBase;
+      const wire = task && wireContext?.pathname === location.pathname && wireContext.reading.workspaceMode === mode &&
+        Date.now() - wireContext.reading.ts < WIRE_TTL_MS && (!isDraftConversationKey(convKey) || modelMatches) ? wireContext.reading : null;
+      const prewarm = !wire && scope && taskPrewarmResult?.scopeKey === scope.scopeKey ? taskPrewarmResult : null;
+      const warn = wire?.field81 === 1;
+      const thinking = wire?.thinkingName || (prewarm ? WIRE_LEVELS[prewarm.level === 'medium' ? 4 : 2] : '');
+      const label = task ? uiText('Task', '任务') : uiText('Chat', '对话');
+      const text = thinking ? `${label} · ${warn ? '⚠' : ''}${thinking}` : label;
+      if (pill.textContent !== text) pill.textContent = text;
+      setAttrIfChanged(pill, 'data-hidden', String(!convKey));
+      setAttrIfChanged(pill, 'data-mode', mode);
+      setAttrIfChanged(pill, 'data-wire-warn', String(warn));
+      setAttrIfChanged(pill, 'data-wire-source', wire?.source || (prewarm ? 'prewarm' : ''));
+      setAttrIfChanged(pill, 'title', wire
+        ? `modelId: ${wire.modelId ?? '—'} | field80: ${wire.field80 ?? '—'} | field81: ${wire.field81 ?? '—'} | source: ${wire.source}`
+        : prewarm ? uiText('Preset in Chat; awaiting Task request', '已在对话模式预设，等待任务请求验证') : '');
     }
     if (uiRefs.autoHighBtn) {
       const level = getAutoThinkingLevel();
@@ -4914,7 +5137,7 @@
         uiRefs.autoHighBtn,
         'title',
         mode === 'task'
-          ? uiText('Task mode has no thinking-level menu (Auto Thinking applies in Chat mode)', '任务模式没有思考级别菜单（仅在对话模式中自动切换）')
+          ? uiText('Task drafts preset the thinking level in Chat before the first prompt', '新任务在首次发送前借用对话模式预设思考级别')
           : uiText('Click to cycle Auto Thinking level in Chat mode (High → Medium → Off)', '点击切换对话模式自动思考级别（高 → 中 → 关）')
       );
     }
@@ -4999,10 +5222,9 @@
     return null;
   }
 
-  function getCurrentAutoHighScope(btn) {
+  function getCurrentAutoHighScope(btn, workspaceMode = getWorkspaceMode()) {
     const meta = extractModeButtonMeta(btn);
     const convKey = extractConversationKey() || 'new';
-    const workspaceMode = getWorkspaceMode();
     const targetLevel = getAutoThinkingLevel();
     return {
       meta,
@@ -5135,9 +5357,95 @@
     );
   }
 
+  function findDraftModeTab(mode) {
+    return Array.from(document.querySelectorAll(DRAFT_MODE_SELECTORS[mode])).find((tab) =>
+      isElementRendered(tab) && !tab.disabled && tab.getAttribute?.('aria-disabled') !== 'true');
+  }
+
+  function draftComposerIsEmpty() {
+    const editor = findQuickPromptEditor();
+    return isElementRendered(editor) && !String(editor.value ?? editor.innerText ?? editor.textContent ?? '').replace(/\u200b/g, '').trim()
+      && countAttachedMentions(editor) === 0;
+  }
+
+  function startTaskPrewarm({ meta, convKey, scopeKey, targetLevel }) {
+    const pathname = location.pathname;
+    if (!DRAFT_APP_PATH_RE.test(pathname) || !isDraftConversationKey(convKey) || meta.isAuto ||
+        taskPrewarmScope === scopeKey || !draftComposerIsEmpty()) return false;
+    const chatTab = findDraftModeTab('chat');
+    const taskTab = findDraftModeTab('task');
+    if (!chatTab || !taskTab || !isDraftSwitcherSelected(taskTab)) return false;
+    const cooldown = 450 - (Date.now() - taskPrewarmLastAttemptAt);
+    if (cooldown > 0) {
+      if (!taskPrewarmRetryTimer) taskPrewarmRetryTimer = setTimeout(() => {
+        taskPrewarmRetryTimer = null;
+        ensureHighThinkingLevel();
+      }, cooldown);
+      return false;
+    }
+
+    taskPrewarmScope = scopeKey;
+    taskPrewarmResult = null;
+    taskPrewarmLastAttemptAt = Date.now();
+    taskPrewarmInFlight = true;
+    const epoch = workspaceEpoch;
+    const guard = taskPrewarmGuard = new AbortController();
+    let cancelled = false;
+    const onClick = (event) => {
+      if (!event.isTrusted) return;
+      const target = event.target;
+      if (target?.closest?.(`${DRAFT_MODE_SELECTORS.chat}, ${DRAFT_MODE_SELECTORS.task}, ${SEND_PROMPT_SELECTOR}`)) {
+        cancelled = true;
+      }
+    };
+    const onComposerAction = (event) => {
+      if (event.isTrusted && findQuickPromptEditor()?.contains?.(event.target) &&
+          (event.type === 'beforeinput' || (event.key === 'Enter' && !event.shiftKey))) cancelled = true;
+    };
+    const listeners = { capture: true, signal: guard.signal };
+    document.addEventListener('click', onClick, listeners);
+    document.addEventListener('keydown', onComposerAction, listeners);
+    document.addEventListener('beforeinput', onComposerAction, listeners);
+    const stillDraft = () => !workspaceTornDown && location.pathname === pathname && workspaceEpoch === epoch && !isCurrentlyGenerating();
+    const canApply = () => !cancelled && stillDraft() && draftComposerIsEmpty() &&
+      isDraftSwitcherSelected(findDraftModeTab('chat')) && getAutoThinkingLevel() === targetLevel &&
+      extractModeButtonMeta(findModePickerButton() || chatTab).modelBase === meta.modelBase;
+
+    (async () => {
+      let applied = false;
+      try {
+        chatTab.click();
+        const btn = await pollForValue(() => canApply() ? findModePickerButton() : null, [40, 60, 100, 150, 220]);
+        if (!btn || !canApply()) return;
+        if (extractModeButtonMeta(btn).thinkingLevel === targetLevel) {
+          applied = true;
+        } else {
+          const outcome = await applyThinkingLevel(btn, targetLevel, canApply);
+          const current = findModePickerButton();
+          applied = canApply() && (outcome === 'already_target' ||
+            (current && extractModeButtonMeta(current).thinkingLevel === targetLevel));
+        }
+      } catch {
+        // An unavailable menu must not strand an otherwise untouched draft in Chat.
+      } finally {
+        try {
+          if (!cancelled && stillDraft() && draftComposerIsEmpty() &&
+              isDraftSwitcherSelected(findDraftModeTab('chat'))) findDraftModeTab('task')?.click();
+          if (applied && !cancelled && stillDraft()) taskPrewarmResult = { scopeKey, level: targetLevel };
+        } finally {
+          guard.abort();
+          taskPrewarmGuard = null;
+          taskPrewarmInFlight = false;
+          if (!workspaceTornDown) syncWorkspaceModeUI();
+        }
+      }
+    })();
+    return true;
+  }
+
   function ensureHighThinkingLevel() {
     const targetLevel = getAutoThinkingLevel();
-    if (targetLevel === 'off' || autoHighInFlight) return false;
+    if (targetLevel === 'off' || autoHighInFlight || taskPrewarmInFlight || workspaceTornDown) return false;
     if (NON_CHAT_PATH_RE.test(location.pathname)) return false;
     if (Date.now() < autoHighNavSettleUntil) return false;
     if (isCurrentlyGenerating()) return false;
@@ -5147,8 +5455,9 @@
     if (btn.disabled || btn.getAttribute?.('aria-disabled') === 'true') return false;
     if (btn.getAttribute?.('aria-expanded') === 'true' || isElementRendered(document.querySelector?.('[data-test-id="gem-mode-menu"]'))) return false;
 
-    const { meta, convKey, workspaceMode, scopeKey } = getCurrentAutoHighScope(btn);
-    if (workspaceMode === 'task') return false;
+    const scope = getCurrentAutoHighScope(btn);
+    const { meta, workspaceMode, scopeKey } = scope;
+    if (workspaceMode === 'task') return startTaskPrewarm(scope);
     if (meta.isAuto) return false;
     if (autoHighUserOverrides.has(scopeKey)) return false;
     if (meta.thinkingLevel === targetLevel) {
@@ -5165,126 +5474,130 @@
     autoHighLastAttemptAt = now;
 
     autoHighInFlight = true;
-    document.documentElement?.classList?.add('gxu-auto-thinking-stealth');
+    const epoch = workspaceEpoch;
+    const pathname = location.pathname;
+    applyThinkingLevel(btn, targetLevel, () => {
+      if (workspaceTornDown || epoch !== workspaceEpoch || pathname !== location.pathname ||
+          getWorkspaceMode() !== workspaceMode || isCurrentlyGenerating() || autoHighUserOverrides.has(scopeKey)) return false;
+      const liveBtn = findModePickerButton();
+      return !!liveBtn && getCurrentAutoHighScope(liveBtn, workspaceMode).scopeKey === scopeKey;
+    })
+      .catch(() => 'retry')
+      .then((outcome) => {
+        autoHighInFlight = false;
+        if (workspaceTornDown) return;
+        syncWorkspaceModeUI();
+        if (epoch !== workspaceEpoch || pathname !== location.pathname) return;
+        const updatedBtn = findModePickerButton() || btn;
+        if (outcome === 'already_target' || outcome === 'unsupported' ||
+            (outcome === 'clicked_target' && extractModeButtonMeta(updatedBtn).thinkingLevel === targetLevel)) {
+          autoHighDoneScopes.add(scopeKey);
+        } else if ((autoHighAttempts.get(scopeKey) || 0) < 3) {
+          setTimeout(ensureHighThinkingLevel, 500);
+        }
+      });
+    return true;
+  }
 
+  async function applyThinkingLevel(btn, targetLevel, canApply) {
+    const subTriggerAlreadyRe = targetLevel === 'medium'
+      ? /thinking\s*level\s+medium\b|思考[^\n]*中/i
+      : /thinking\s*level\s+high\b|思考[^\n]*高/i;
+    let outcome = 'retry';
+    const pathname = location.pathname;
+    const epoch = workspaceEpoch;
+    const samePage = () => !workspaceTornDown && pathname === location.pathname && epoch === workspaceEpoch;
+    if (!canApply()) return outcome;
+    document.documentElement?.classList?.add('gxu-auto-thinking-stealth');
     try {
       btn.click?.();
-    } catch {
-      document.documentElement?.classList?.remove('gxu-auto-thinking-stealth');
-      autoHighInFlight = false;
-      if ((autoHighAttempts.get(scopeKey) || 0) < 3) setTimeout(() => ensureHighThinkingLevel(), 500);
-      return false;
-    }
+      const menu = await pollForValue(() => { const m = findRootModeMenu(btn); return m && isElementRendered(m) && m.querySelector?.('[role="menuitem"], [role="menuitemradio"]') ? m : null; }, [40, 60, 80, 100, 150]);
+      if (menu && canApply()) {
+        let thinkingItems = collectThinkingRadios(menu);
+        let targetEntry = thinkingItems.find((x) => x.level === targetLevel) || null;
 
-    const subTriggerAlreadyRe =
-      targetLevel === 'medium'
-        ? /thinking\s*level\s+medium\b|思考[^\n]*中/i
-        : /thinking\s*level\s+high\b|思考[^\n]*高/i;
-
-    (async () => {
-      let outcome = 'retry';
-      try {
-        const menu = await pollForValue(() => { const m = findRootModeMenu(btn); return m && isElementRendered(m) && m.querySelector?.('[role="menuitem"], [role="menuitemradio"]') ? m : null; }, [40, 60, 80, 100, 150]);
-        if (menu) {
-          let thinkingItems = collectThinkingRadios(menu);
-          let targetEntry = thinkingItems.find((x) => x.level === targetLevel) || null;
-
-          if (!targetEntry) {
-            const subTrigger = findThinkingSubmenuTrigger(menu);
-            if (subTrigger) {
-              const subText = stripMaterialIconLigatures(subTrigger.innerText || subTrigger.textContent || '');
-              const subHasInlineRadios = (subTrigger.querySelectorAll?.('[role="menuitemradio"]').length || 0) > 0;
-              if (!subHasInlineRadios && !/低[\s\S]*高|low[\s\S]*high/i.test(subText) && subTriggerAlreadyRe.test(subText)) {
-                outcome = 'already_target';
-              } else {
-                subTrigger.click?.();
-                const findSubTarget = () => {
-                  const subMenus = Array.from(document.querySelectorAll?.('[role="menu"]') || []).filter(
-                    (m) => m !== menu
-                  );
-                  for (const sm of subMenus) {
-                    const subItems = collectThinkingRadios(sm);
-                    const hit = subItems.find((x) => x.level === targetLevel);
-                    if (hit) return hit;
-                  }
-                  const inlineItems = collectThinkingRadios(menu);
-                  const inlineHit = inlineItems.find((x) => x.level === targetLevel && isElementRendered(x.el))
-                    || inlineItems.find((x) => x.level === targetLevel);
-                  if (inlineHit) return inlineHit;
-                  return null;
-                };
-
-                targetEntry = await pollForValue(findSubTarget, [45, 65]);
-                if (!targetEntry && subTrigger.getAttribute?.('aria-expanded') !== 'true') {
-                  if (typeof PointerEvent === 'function') {
-                    subTrigger.dispatchEvent?.(
-                      new PointerEvent('pointerenter', { bubbles: true, pointerType: 'mouse' })
-                    );
-                    subTrigger.dispatchEvent?.(
-                      new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse' })
-                    );
-                  }
-                  if (typeof KeyboardEvent === 'function') {
-                    subTrigger.dispatchEvent?.(
-                      new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true })
-                    );
-                  }
-                  targetEntry = await pollForValue(findSubTarget, [55, 80]);
-                }
-              }
+        if (!targetEntry) {
+          const subTrigger = findThinkingSubmenuTrigger(menu);
+          if (subTrigger) {
+            const subText = stripMaterialIconLigatures(subTrigger.innerText || subTrigger.textContent || '');
+            const subHasInlineRadios = (subTrigger.querySelectorAll?.('[role="menuitemradio"]').length || 0) > 0;
+            if (!subHasInlineRadios && !/低[\s\S]*高|low[\s\S]*high/i.test(subText) && subTriggerAlreadyRe.test(subText)) {
+              outcome = 'already_target';
             } else {
-              const modelOptions = Array.from(
-                menu.querySelectorAll?.('gem-menu-item[role="menuitemradio"], [role="menuitemradio"]') || []
-              ).filter(isModelOptionItem);
-              if (modelOptions.length > 0) {
-                outcome = 'no_thinking_menu';
+              if (!canApply()) return outcome;
+              subTrigger.click?.();
+              const findSubTarget = () => {
+                const subMenus = Array.from(document.querySelectorAll?.('[role="menu"]') || []).filter(
+                  (m) => m !== menu && !isOwnNode(m)
+                );
+                for (const sm of subMenus) {
+                  const subItems = collectThinkingRadios(sm);
+                  const hit = subItems.find((x) => x.level === targetLevel);
+                  if (hit) return hit;
+                }
+                const inlineItems = collectThinkingRadios(menu);
+                const inlineHit = inlineItems.find((x) => x.level === targetLevel && isElementRendered(x.el))
+                  || inlineItems.find((x) => x.level === targetLevel);
+                if (inlineHit) return inlineHit;
+                return null;
+              };
 
+              targetEntry = await pollForValue(findSubTarget, [45, 65]);
+              if (!targetEntry && canApply() && subTrigger.getAttribute?.('aria-expanded') !== 'true') {
+                if (typeof PointerEvent === 'function') {
+                  subTrigger.dispatchEvent?.(
+                    new PointerEvent('pointerenter', { bubbles: true, pointerType: 'mouse' })
+                  );
+                  subTrigger.dispatchEvent?.(
+                    new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse' })
+                  );
+                }
+                if (typeof KeyboardEvent === 'function') {
+                  subTrigger.dispatchEvent?.(
+                    new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true })
+                  );
+                }
+                targetEntry = await pollForValue(findSubTarget, [55, 80]);
               }
             }
-          }
-
-          if (targetEntry) {
-            const { el: targetItem } = targetEntry;
-            if (targetItem.getAttribute?.('aria-checked') === 'true') {
-              outcome = 'already_target';
-            } else if (targetItem.getAttribute?.('aria-disabled') === 'true') {
-              outcome = 'unsupported';
-            } else {
-              targetItem.click?.();
-              outcome = 'clicked_target';
-              await waitMs(45);
+          } else {
+            const modelOptions = Array.from(
+              menu.querySelectorAll?.('gem-menu-item[role="menuitemradio"], [role="menuitemradio"]') || []
+            ).filter(isModelOptionItem);
+            if (modelOptions.length > 0) {
+              outcome = 'no_thinking_menu';
             }
           }
         }
-      } finally {
+
+        if (targetEntry && canApply()) {
+          const { el: targetItem } = targetEntry;
+          if (targetItem.getAttribute?.('aria-checked') === 'true') {
+            outcome = 'already_target';
+          } else if (targetItem.getAttribute?.('aria-disabled') === 'true') {
+            outcome = 'unsupported';
+          } else {
+            targetItem.click?.();
+            outcome = 'clicked_target';
+            await waitMs(45);
+          }
+        }
+      }
+      return outcome;
+    } finally {
+      try {
         const liveBtn = findModePickerButton() || btn;
         if (outcome === 'clicked_target') {
           await pollForValue(() => (!isElementRendered(document.querySelector?.('[data-test-id="gem-mode-menu"]')) ? true : null), [60, 80, 100]);
         }
-        if (liveBtn.getAttribute?.('aria-expanded') === 'true' || isElementRendered(document.querySelector?.('[data-test-id="gem-mode-menu"]'))) {
+        if (samePage() && (liveBtn.getAttribute?.('aria-expanded') === 'true' || isElementRendered(document.querySelector?.('[data-test-id="gem-mode-menu"]')))) {
           closeActiveMenuOverlay(liveBtn);
           await pollForValue(() => (!isElementRendered(document.querySelector?.('[data-test-id="gem-mode-menu"]')) ? true : null), [60, 80, 100]);
         }
-        document.documentElement?.classList?.remove('gxu-auto-thinking-stealth');
-        autoHighInFlight = false;
-        syncWorkspaceModeUI();
-
-        if (outcome === 'already_target' || outcome === 'unsupported') {
-          autoHighDoneScopes.add(scopeKey);
-        } else if (outcome === 'retry' || outcome === 'no_thinking_menu') {
-          if ((autoHighAttempts.get(scopeKey) || 0) < 3) setTimeout(() => ensureHighThinkingLevel(), 500);
-        } else if (outcome === 'clicked_target') {
-          const updatedBtn = findModePickerButton() || btn;
-          if (extractModeButtonMeta(updatedBtn).thinkingLevel === targetLevel) {
-            autoHighDoneScopes.add(scopeKey);
-          } else if ((autoHighAttempts.get(scopeKey) || 0) < 3) {
-            setTimeout(() => ensureHighThinkingLevel(), 500);
-          }
-        }
+      } finally {
+        if (!workspaceTornDown) document.documentElement?.classList?.remove('gxu-auto-thinking-stealth');
       }
-    })();
-
-    return true;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -5748,7 +6061,9 @@
   async function syncProjectsWithWebDav({ silent = false } = {}) {
     if (webdavSyncInFlight) return { ok: false, message: uiText('Sync already in progress', '同步正在进行中') };
     const cfg = loadWebDavConfig();
-    const targetUrl = buildWebDavFileUrl(cfg);
+    const accountEmail = getAccountEmail();
+    const syncAccountKey = getProjectAccountKey(accountEmail || getAccountIndex());
+    const targetUrl = buildWebDavFileUrl(cfg, accountEmail);
     if (!targetUrl) return { ok: false, message: uiText('WebDAV URL is empty', 'WebDAV 地址为空') };
 
     webdavSyncInFlight = true;
@@ -5769,7 +6084,9 @@
         return { ok: false, message: uiText(`GET failed (HTTP ${getRes.status})`, `读取失败（HTTP ${getRes.status}）`) };
       }
 
-      const syncAccountKey = getProjectAccountKey();
+      if (getProjectAccountKey() !== syncAccountKey) {
+        return { ok: false, message: uiText('Account changed during sync', '同步期间账号已切换') };
+      }
       const local = ensureProjectStateLoaded();
       const seqBeforePut = projectStateMutationSeq;
       const merged = remoteState ? mergeProjectStates(local, remoteState) : local;
@@ -5781,7 +6098,7 @@
         return { ok: false, message: uiText(`PUT failed (HTTP ${putRes.status})`, `写入失败（HTTP ${putRes.status}）`) };
       }
 
-      if (projectStateAccount === syncAccountKey) {
+      if (projectStateAccount === syncAccountKey && getProjectAccountKey() === syncAccountKey) {
         if (projectStateMutationSeq !== seqBeforePut) {
           // Concurrent local edit occurred while PUT was in flight: re-merge instead of overwriting with stale payload
           const latestLocal = ensureProjectStateLoaded();
@@ -8854,6 +9171,7 @@
     );
     const replaceNb = isReplaceNotebooksEnabled();
     for (const menu of menus) {
+      if (isOwnNode(menu)) continue;
       let container = menu.querySelector?.('.mat-mdc-menu-content, .mat-menu-content') || menu;
       for (let d = 0; d < 3; d++) {
         const ch = Array.from(container.children || []);
@@ -10017,7 +10335,7 @@
     }
 
     const inputArea = findComposerInputArea();
-    const editor = findComposerEditor();
+    const editor = findQuickPromptEditor();
     if (!inputArea || !editor) {
       return false;
     }
@@ -10202,6 +10520,7 @@
 
   function handleUrlTransitionIfNeeded() {
     if (location.href === lastHref) return false;
+    noteWorkspacePathChange();
     const prevHref = lastHref;
     const prevAccount = getAccountIndex(prevHref);
     const prevConvKey = lastObservedConvKey;
@@ -10234,7 +10553,7 @@
   }
 
   function scheduleUISync() {
-    if (syncScheduled) return;
+    if (workspaceTornDown || syncScheduled) return;
     const sinceScroll = Date.now() - lastSidebarScrollAt;
     if (sinceScroll < 160) {
       if (!scrollDotsRaf) {
@@ -10254,6 +10573,7 @@
     syncScheduled = true;
     setTimeout(() => {
       syncScheduled = false;
+      if (workspaceTornDown) return;
       const navigated = handleUrlTransitionIfNeeded();
       syncTheme();
       trySyncQuotaFromUsagePageDom();
@@ -10298,6 +10618,7 @@
       if (typeof origPushState === 'function') {
         window.history.pushState = function (...args) {
           const ret = origPushState.apply(this, args);
+          noteWorkspacePathChange();
           scheduleUISync();
           return ret;
         };
@@ -10305,6 +10626,7 @@
       if (typeof origReplaceState === 'function') {
         window.history.replaceState = function (...args) {
           const ret = origReplaceState.apply(this, args);
+          noteWorkspacePathChange();
           scheduleUISync();
           return ret;
         };
@@ -10312,7 +10634,7 @@
     } catch {}
 
     let cleanedUp = false;
-    const pageWin = typeof unsafeWindow !== 'undefined' && unsafeWindow ? unsafeWindow : window;
+    const removeWorkspaceWireTap = installWorkspaceWireTap();
     const origPageFetch = typeof pageWin.fetch === 'function' ? pageWin.fetch : null;
     try {
       if (origPageFetch && !origPageFetch.__gxuQuotaTapped) {
@@ -10415,6 +10737,13 @@
     const doCleanup = () => {
       if (cleanedUp) return;
       cleanedUp = true;
+      workspaceTornDown = true;
+      taskPrewarmGuard?.abort();
+      clearTimeout(taskPrewarmRetryTimer);
+      clearTimeout(autoHighRetryTimer);
+      document.documentElement?.classList?.remove('gxu-auto-thinking-stealth');
+      removeWorkspaceWireTap();
+      clearWorkspaceWire();
       languageMenuController?.abort();
       stopNativeTranslations();
       try {
@@ -10568,7 +10897,7 @@
     document.addEventListener(
       'click',
       (e) => {
-        if (!e?.isTrusted) return;
+        if (cleanedUp || !e?.isTrusted || isOwnNode(e.target)) return;
         const target = e.target;
         const radio = target?.closest?.('gem-menu-item[role="menuitemradio"], [role="menuitemradio"]');
         if (radio) {
@@ -10582,7 +10911,7 @@
             const btn = findModePickerButton();
             if (btn) {
               const { scopeKey } = getCurrentAutoHighScope(btn);
-              if (level === 'high') {
+              if (level === getAutoThinkingLevel()) {
                 autoHighUserOverrides.delete(scopeKey);
                 autoHighDoneScopes.add(scopeKey);
               } else {
@@ -10601,7 +10930,7 @@
             clearAutoHighForConv(extractConversationKey());
             resetAutoHighForNavigation(220);
           } else if (kind === 'task') {
-            setTimeout(() => syncWorkspaceModeUI(), 80);
+            scheduleUISync();
           }
         }
       },
@@ -10654,6 +10983,9 @@
       exportConversationMarkdown,
       syncMenuExportItem,
       ensureHighThinkingLevel,
+      getAutoThinkingLevel,
+      setAutoThinkingLevel,
+      formatAutoThinkingLabel,
       getWorkspaceMode,
       classifyThinkingLevelItem,
       isModelOptionItem,

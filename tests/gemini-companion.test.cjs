@@ -491,12 +491,12 @@ function createMiniDOM({
   return { hookApi, document, location, footerRow, profileBlock, gearBtn, scroller, storage, sidenav };
 }
 
-test('v2.2.18 keeps Gemini Companion identity, native M3 tokens, blue icon, matches metadata, and avoids innerHTML', () => {
+test('v2.2.19 keeps Gemini Companion identity, native M3 tokens, blue icon, matches metadata, and avoids innerHTML', () => {
   assert.match(scriptSource, /@name\s+Gemini Companion/);
   assert.match(metaSource, /@name\s+Gemini Companion/);
   assert.match(scriptSource, /@icon\s+data:image\/svg\+xml/);
-  assert.match(scriptSource, /@version\s+2\.2\.18/);
-  assert.match(metaSource, /@version\s+2\.2\.18/);
+  assert.match(scriptSource, /@version\s+2\.2\.19/);
+  assert.match(metaSource, /@version\s+2\.2\.19/);
   assert.match(scriptSource, /:has\(> \.gxu-all-proj-icon\)/);
   assert.doesNotMatch(scriptSource, /loadCachedQuota\([^)]*\);\s*loadProjectState\([^)]+\)/);
   assert.doesNotMatch(scriptSource, /\.innerHTML\s*=/);
@@ -3100,4 +3100,20 @@ test('v2.2.18 pill language switcher, safe native Chinese UI translation, and qu
   assert.equal(saved[0].label, 'Strict');
   assert.equal(saved[0].text, 'Verify every step.');
   assert.equal(saved[1].text, 'Short standalone prompt');
+});
+
+
+test('v2.2.19 merges Auto Medium/High thinking levels, unsafeWindow wire-tap telemetry, and email-keyed projects', () => {
+  assert.match(scriptSource, /@noframes/);
+  assert.match(scriptSource, /@grant\s+unsafeWindow/);
+  assert.match(scriptSource, /function installWorkspaceWireTap\(/);
+  const env = createMiniDOM({ href: 'https://gemini.google.com/u/1/app/abc' });
+  assert.equal(env.hookApi.getAutoThinkingLevel(), 'high');
+  assert.match(env.hookApi.formatAutoThinkingLabel('medium'), /Medium|中/);
+  env.hookApi.setAutoThinkingLevel('medium');
+  assert.equal(env.hookApi.getAutoThinkingLevel(), 'medium');
+  env.hookApi.setAutoThinkingLevel('off');
+  assert.equal(env.hookApi.getAutoThinkingLevel(), 'off');
+  assert.equal(typeof env.hookApi.getProjectAccountKey, 'function');
+  assert.equal(typeof env.hookApi.getAccountEmail, 'function');
 });
